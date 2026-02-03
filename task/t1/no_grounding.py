@@ -55,13 +55,20 @@ class TokenTracker:
         }
 
 
+# llm_client = AzureChatOpenAI(
+#     #TODO:
+#     # temperature=0.0
+#     # azure_deployment='gpt-4o'
+#     # azure_endpoint=DIAL_URL
+#     # api_key=SecretStr(API_KEY)
+#     # api_version=""
+# )
 llm_client = AzureChatOpenAI(
-    #TODO:
-    # temperature=0.0
-    # azure_deployment='gpt-4o'
-    # azure_endpoint=DIAL_URL
-    # api_key=SecretStr(API_KEY)
-    # api_version=""
+    temperature=0.0,
+    azure_deployment="gpt-4o",
+    azure_endpoint=DIAL_URL,
+    api_key=SecretStr(API_KEY),
+    api_version=""
 )
 
 token_tracker = TokenTracker()
@@ -77,47 +84,125 @@ def join_context(context: list[dict[str, Any]]) -> str:
     return context_str
 
 
+# async def generate_response(system_prompt: str, user_message: str) -> str:
+#     print("Processing...")
+#     #TODO:
+#     # 1. Create messages array with:
+#     #       - SystemMessage(content=system_prompt)
+#     #       - HumanMessage(content=user_message)
+#     # 2. Generate response (use `ainvoke`, don't forget to `await` the response)
+#     # 3. Get usage: response.response_metadata.get('token_usage', {}).get("total_tokens", 0)
+#     # 4. Add tokens to `token_tracker`
+#     # 5. Print `response.content` and `total_tokens`
+#     # 5. return `response.content`
+#     raise NotImplementedError
+
 async def generate_response(system_prompt: str, user_message: str) -> str:
     print("Processing...")
-    #TODO:
-    # 1. Create messages array with:
-    #       - SystemMessage(content=system_prompt)
-    #       - HumanMessage(content=user_message)
-    # 2. Generate response (use `ainvoke`, don't forget to `await` the response)
-    # 3. Get usage: response.response_metadata.get('token_usage', {}).get("total_tokens", 0)
-    # 4. Add tokens to `token_tracker`
-    # 5. Print `response.content` and `total_tokens`
-    # 5. return `response.content`
-    raise NotImplementedError
+    messages = [
+        SystemMessage(content=system_prompt),
+        HumanMessage(content=user_message),
+    ]
 
+    # Call the chat model with messages
+    response = await llm_client.ainvoke(messages)
+
+    # Robust extraction of token usage and content across different return shapes
+    response_meta = {}
+
+    # Common places where metadata can appear
+    if hasattr(response, "response_metadata") and response.response_metadata:
+        response_meta = response.response_metadata
+    elif hasattr(response, "llm_output") and response.llm_output:
+        response_meta = response.llm_output
+    elif isinstance(response, dict):
+        # some implementations return plain dicts
+        response_meta = response.get("response_metadata") or response.get("llm_output") or {}
+
+    # Try to read token usage from known keys
+    token_usage = {}
+    if isinstance(response_meta, dict):
+        token_usage = response_meta.get("token_usage") or response_meta.get("usage") or {}
+
+    # Fallback: some providers nest usage differently
+    if not token_usage and isinstance(response, dict):
+        # e.g., { 'usage': { 'total_tokens': X } }
+        token_usage = response.get("usage") or {}
+
+    try:
+        total_tokens = int(token_usage.get("total_tokens", 0))
+    except Exception:
+        total_tokens = 0
+
+    # Track tokens (safe to add 0)
+    token_tracker.add_tokens(total_tokens)
+
+    # Extract content safely from possible shapes
+    content = None
+    # Preferred attribute
+    if hasattr(response, "content"):
+        content = getattr(response, "content")
+    # Some results expose `text`
+    if not content and hasattr(response, "text"):
+        content = getattr(response, "text")
+    # Some return dicts
+    if not content and isinstance(response, dict):
+        # common keys
+        content = response.get("content") or response.get("text") or response.get("answer")
+    # Final fallback: stringify the response
+    if content is None:
+        try:
+            content = str(response)
+        except Exception:
+            content = ""
+
+    content = content or ""
+
+    print(content)
+    print("Tokens used in this call:", total_tokens)
+    return content
 
 async def main():
     print("Query samples:")
     print(" - Do we have someone with name John that loves traveling?")
 
     user_question = input("> ").strip()
-    if user_question:
-        print("\n--- Searching user database ---")
+    if not user_question:
+        return
 
-        #TODO:
-        # 1. Get all users (use UserClient)
-        # 2. Split all users on batches (100 users in 1 batch). We need it since LLMs have its limited context window
-        # 3. Prepare tasks for async run of response generation for users batches:
-        #       - create array tasks
-        #       - iterate through `user_batches` and call `generate_response` with these params:
-        #           - system_prompt=BATCH_SYSTEM_PROMPT
-        #           - user_message=USER_PROMPT.format(context=join_context(user_batch), query=user_question)
-        # 4. Gather tasks: `await asyncio.gather(*tasks)`
-        # 5. Filter results on 'NO_MATCHES_FOUND' (see instructions for BATCH_SYSTEM_PROMPT)
-        # 5. If results after filtration are present:
-        #       - combine filtered results `"\n\n".join(relevant_results)`
-        #       - call `await generate_response` with such params:
-        #           - system_prompt=FINAL_SYSTEM_PROMPT,
-        #           - user_message=f"SEARCH RESULTS:\n{combined_results}\n\nORIGINAL QUERY: {user_question}"
-        # 6. Otherwise prin the info that `No users found matching`
-        # 7. In the end print info about usage, you will be impressed of how many tokens you have used. (imagine if we have 10k or 100k users 😅)
-    raise NotImplementedError
+    print("\n--- Searching user database ---")
+    user_client = UserClient()
+    all_users = user_client.get_all_users()
+    if asyncio.iscoroutine(all_users):
+        all_users = await all_users
+    all_users = all_users or []
 
+    # split into batches of 100
+    batch_size = 100
+    user_batches = [all_users[i:i + batch_size] for i in range(0, len(all_users), batch_size)]
+    tasks = []
+    for batch in user_batches:
+        prompt = USER_PROMPT.format(context=join_context(batch), query=user_question)
+        tasks.append(generate_response(BATCH_SYSTEM_PROMPT, prompt))
+
+    batch_results = []
+    if tasks:
+        batch_results = await asyncio.gather(*tasks)
+
+    # filter out NO_MATCHES_FOUND and empties
+    relevant_results = [r for r in batch_results if r and r.strip() != "NO_MATCHES_FOUND"]
+
+    if relevant_results:
+        combined = "\n\n".join(relevant_results)
+        final_input = f"SEARCH RESULTS:\n{combined}\n\nORIGINAL QUERY: {user_question}"
+        final_response = await generate_response(FINAL_SYSTEM_PROMPT, final_input)
+        print("\n--- Final results ---")
+        print(final_response)
+    else:
+        print("No users found matching the query.")
+
+    print("\n--- Token usage summary ---")
+    print(token_tracker.get_summary())
 
 if __name__ == "__main__":
     asyncio.run(main())
