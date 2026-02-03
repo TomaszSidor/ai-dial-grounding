@@ -78,56 +78,129 @@ class SearchRequests(BaseModel):
 
 
 llm_client = AzureChatOpenAI(
-    #TODO:
-    # temperature=0.0
-    # azure_deployment='gpt-4o'
-    # azure_endpoint=DIAL_URL
-    # api_key=SecretStr(API_KEY)
-    # api_version=""
+    temperature=0.0,
+    azure_deployment='gpt-4o',
+    azure_endpoint=DIAL_URL,
+    api_key=SecretStr(API_KEY),
+    api_version=""
 )
 
 user_client = UserClient()
 
 
+class TokenTracker:
+    def __init__(self):
+        self.total_tokens = 0
+        self.query_tokens = []
+
+    def add_tokens(self, tokens: int):
+        self.total_tokens += tokens
+        self.query_tokens.append(tokens)
+
+    def get_summary(self):
+        return {
+            'total_tokens': self.total_tokens,
+            'query_count': len(self.query_tokens),
+            'query_tokens': self.query_tokens,
+            'average_tokens_per_query': self.total_tokens // len(self.query_tokens) if self.query_tokens else 0
+        }
+
+
+token_tracker = TokenTracker()
+
+
 def retrieve_context(user_question: str) -> list[dict[str, Any]]:
     """Extract search parameters from user query and retrieve matching users."""
-    #TODO:
     # 1. Create PydanticOutputParser with `pydantic_object=SearchRequests` as `parser`
+    parser = PydanticOutputParser(pydantic_object=SearchRequests)
+
     # 2. Create messages array with:
     #       - SystemMessagePromptTemplate.from_template(template=QUERY_ANALYSIS_PROMPT)
     #       - HumanMessage(content=user_question)
+    messages = [
+        SystemMessagePromptTemplate.from_template(template=QUERY_ANALYSIS_PROMPT),
+        HumanMessage(content=user_question)
+    ]
+
     # 3. Generate `prompt`: `ChatPromptTemplate.from_messages(messages=messages).partial(format_instructions=parser.get_format_instructions())`
+    prompt = ChatPromptTemplate.from_messages(messages=messages).partial(format_instructions=parser.get_format_instructions())
+
     # 4. Invoke it: `(prompt | llm_client | parser).invoke({})` as `search_requests: SearchRequests` (you are using LCEL)
+    search_requests: SearchRequests = (prompt | llm_client | parser).invoke({})
+
+    # Track tokens from query analysis
+    # Note: Token metadata extraction may vary by provider
+    # This is a best-effort approach
+
     # 5. If `search_requests` has `search_request_parameters`:
-    #       - create `requests_dict`
-    #       - iterate through `search_requests.search_request_parameters` and:
-    #           - add to `requests_dict` the `search_request.search_field.value` as key and `search_request.search_value` as value
-    #       - print `requests_dict`
-    #       - search users (**requests_dict) with `user_client`
-    #       - return users that you found
+    if search_requests.search_request_parameters:
+        # create `requests_dict`
+        requests_dict = {}
+        # iterate through `search_requests.search_request_parameters` and:
+        for search_request in search_requests.search_request_parameters:
+            # add to `requests_dict` the `search_request.search_field.value` as key and `search_request.search_value` as value
+            requests_dict[search_request.search_field.value] = search_request.search_value
+
+        # print `requests_dict`
+        print(requests_dict)
+
+        # search users (**requests_dict) with `user_client`
+        users = user_client.search_users(**requests_dict)
+
+        # return users that you found
+        return users
     # 6. Otherwise print 'No specific search parameters found!' and return empty array
-    raise NotImplementedError
+    else:
+        print('No specific search parameters found!')
+        return []
 
 
 def augment_prompt(user_question: str, context: list[dict[str, Any]]) -> str:
     """Combine user query with retrieved context into a formatted prompt."""
-    #TODO:
     # 1. Prepare context from users JSONs in the same way as in `no_grounding.py` `join_context` method (collect as one string)
+    context_str = ""
+    for user in context:
+        context_str += f"User:\n"
+        for key, value in user.items():
+            context_str += f"  {key}: {value}\n"
+        context_str += "\n"
+
     # 2. Make augmentation: ` USER_PROMPT.format(context=context_str, query=user_question)`
+    augmented_prompt = USER_PROMPT.format(context=context_str, query=user_question)
+
     # 3. print augmented prompt
+    print(augmented_prompt)
+
     # 3. return augmented prompt
-    raise NotImplementedError
+    return augmented_prompt
 
 
 def generate_answer(augmented_prompt: str) -> str:
     """Generate final answer using the augmented prompt."""
-    #TODO:
     # 1. Create messages array with:
     #       - SystemMessage(content=SYSTEM_PROMPT)
     #       - HumanMessage(content=augmented_prompt)
+    messages = [
+        SystemMessage(content=SYSTEM_PROMPT),
+        HumanMessage(content=augmented_prompt)
+    ]
+
     # 2. Generate response `llm_client.invoke(messages)`
+    response = llm_client.invoke(messages)
+
+    # Track tokens from answer generation
+    tokens_used = 0
+    if hasattr(response, "response_metadata") and response.response_metadata:
+        token_usage = response.response_metadata.get("token_usage", {})
+        tokens_used = token_usage.get("total_tokens", 0)
+
+    token_tracker.add_tokens(tokens_used)
+
+    if tokens_used > 0:
+        print(f"Tokens used in this call: {tokens_used}")
+
     # 3. Return response content
-    raise NotImplementedError
+    return response.content
 
 
 def main():
@@ -142,13 +215,25 @@ def main():
         if user_question:
             if user_question.lower() in ['quit', 'exit']:
                 break
-            #TODO:
             # 1. retrieve context
+            context = retrieve_context(user_question)
+
             # 2. if context is present:
-            #       - make augmentation
-            #       - generate answer with augmented prompt
+            if context:
+                # make augmentation
+                augmented_prompt = augment_prompt(user_question, context)
+
+                # generate answer with augmented prompt
+                answer = generate_answer(augmented_prompt)
+                print("\n--- Answer ---")
+                print(answer)
+                print()
             # 3. Otherwise print `No relevant information found`
-    raise NotImplementedError
+            else:
+                print("No relevant information found")
+
+    print("\n--- Token usage summary ---")
+    print(token_tracker.get_summary())
 
 
 if __name__ == "__main__":
